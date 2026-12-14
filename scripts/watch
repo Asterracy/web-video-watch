@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""macOS playback capture. Each stdout line is a complete JSON event."""
+import argparse, contextlib, hashlib, json, os, pathlib, re, shutil
+import signal, subprocess, sys, tempfile, threading, time
+
+Path = pathlib.Path
+HERE = Path(__file__).resolve()
+ROOT = Path.home() / "Library/Caches/web-video-watch"
+RUN = re.compile(r"run-[a-zA-Z0-9_-]{8,40}")
+CLIP = re.compile(r"[0-9]{4}\.(mp4|partial)")
+TTL = 1800
+os.umask(0o077)
+
+
+def emit(**data):
+    print(json.dumps(data, ensure_ascii=False), flush=True)
+
+
+def binary():
+    source = HERE.with_name("Capture.swift")
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()[:16]
+    target = ROOT / ("capture-" + digest)
+    if not target.exists():
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            build = Path(tmp) / "capture"
+            subprocess.run(["xcrun", "swiftc", "-parse-as-library", "-O",
+                            "-suppress-warnings", source, "-o", build], check=True)
+            build.replace(target)
+    return target
+
+
+def known(run):
+    return (run.parent == ROOT and RUN.fullmatch(run.name)
+            and not run.is_symlink() and run.is_dir())
+
+
+def discard(run):
+    if known(run):
+        (run / ".active").unlink(missing_ok=True)
+        for p in run.iterdir():
+            if CLIP.fullmatch(p.name) and not p.is_symlink() and p.is_file():
+                p.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            run.rmdir()
+
+
+def gc():
+    for run in ROOT.glob("run-*"):
+        if known(run) and time.time() - run.stat().st_mtime > 3600 + 660:
+            discard(run)
+
+
+def expire(run, ttl):
+    # Folder names are unique. Exit early once all acknowledged clips are gone.
+    deadline = time.time() + ttl
+    while known(run) and time.time() < deadline:
+        time.sleep(min(8, max(0, deadline - time.time())))
+    discard(run)
+
+
+def audio_check(path):
+    # Check the encoded clip itself. No PCM file is created.
+    result = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-i", path,
+                             "-map", "0:a:0", "-af", "volumedetect", "-f", "null", "-"],
+                            capture_output=True, text=True, timeout=8)
+    match = re.search(r"max_volume:\s*(-?[0-9.]+) dB", result.stderr)
+    if result.returncode or not match:
+        return {"audio": "unverified"}
+    peak = float(match[1])
+    return {"audio": "silent" if peak < -70 else "signal", "peakDB": peak}
+
+
+def record(a):
+    exe = binary()
+    if not a.mute and not shutil.which("ffmpeg"):
+        raise RuntimeError("ffmpeg required for sound checks")
+    folder = Path(tempfile.mkdtemp(prefix="run-", dir=ROOT))
+    (folder / ".active").touch()
+    command = [exe, str(a.window), a.crop, a.mode, str(a.seconds), str(a.segment),
+               "no" if a.mute else "yes", folder, a.size]
+    ok = False
+    try:
+        subprocess.Popen([sys.executable, HERE, "_expire", folder, str(a.seconds + a.ttl + 30)],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        emit(event="session", folder=str(folder), mode=a.mode, ttl=a.ttl)
+        with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as proc:
+            watchdog = threading.Timer(a.seconds + 25, proc.kill)
+            watchdog.start()
+            try:
+                for line in proc.stdout:
+                    row = json.loads(line)
+                    if row.get("event") == "ready":
+                        if a.mute:
+                            row["audio"] = "off"
+                        elif not row["audioPackets"]:
+                            row["audio"] = "missing"
+                        else:
+                            row.update(audio_check(row["path"]))
+                    elif row.get("event") == "done":
+                        ok = True
+                    elif row.get("event") == "error":
+                        raise RuntimeError(row["message"])
+                    emit(**row)
+                if proc.wait() or not ok:
+                    raise RuntimeError("Capture interrupted or encoder failed")
+            finally:
+                watchdog.cancel()
+                if proc.poll() is None:
+                    proc.kill()
+    finally:
+        (folder / ".active").unlink(missing_ok=True)
+        if not ok:
+            discard(folder)
+        elif known(folder):
+            with contextlib.suppress(OSError):
+                folder.rmdir()
+
+
+def ack(paths):
+    files = [Path(s) for s in paths]
+    for p in files:
+        if not (known(p.parent) and CLIP.fullmatch(p.name) and p.suffix == ".mp4"
+                and not p.is_symlink() and p.is_file()):
+            raise ValueError("Expected a ready clip from this tool")
+    for p in files:
+        p.unlink(missing_ok=True)
+        emit(event="removed", path=str(p))
+        # Active writers can be between segments. Only the recorder may remove
+        # an empty directory until it exits.
+        with contextlib.suppress(OSError):
+            if not (p.parent / ".active").exists():
+                p.parent.rmdir()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("windows", help="list visible window IDs and sizes in points")
+    rec = sub.add_parser("record", help="bounded window capture with JSONL output")
+    rec.add_argument("--window", type=int, required=True)
+    rec.add_argument("--size", required=True, help="expected window WIDTHxHEIGHT")
+    rec.add_argument("--crop", required=True, help="window-local x,y,width,height in points")
+    rec.add_argument("--mode", choices=["auto", "talk", "detail"], default="auto")
+    rec.add_argument("--seconds", type=int, required=True)
+    rec.add_argument("--segment", type=int, default=15)
+    rec.add_argument("--ttl", type=int, default=TTL, help="fallback retention, 10..3600 seconds")
+    rec.add_argument("--mute", action="store_true", help="capture only video")
+    sub.add_parser("ack", help="delete analyzed clips").add_argument("paths", nargs="+")
+    sub.add_parser("gc", help="sweep abandoned sessions")
+    a = parser.parse_args()
+    gc()
+    if a.cmd == "windows":
+        subprocess.run([binary(), "windows"], check=True)
+    elif a.cmd == "record":
+        if not (1 <= a.seconds <= 600 and 2 <= a.segment <= 60 and 10 <= a.ttl <= 3600):
+            parser.error("seconds 1..600, segment 2..60, ttl 10..3600")
+        record(a)
+    elif a.cmd == "ack":
+        ack(a.paths)
+    else:
+        emit(event="swept")
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    try:
+        ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if ROOT.is_symlink() or ROOT.stat().st_uid != os.getuid():
+            raise RuntimeError("Unsafe cache root")
+        ROOT.chmod(0o700)
+        if len(sys.argv) == 4 and sys.argv[1] == "_expire":
+            expire(Path(sys.argv[2]), int(sys.argv[3]))
+        else:
+            main()
+    except Exception as exc:
+        emit(event="error", message=str(exc))
+        sys.exit(1)
