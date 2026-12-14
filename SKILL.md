@@ -1,22 +1,35 @@
 ---
 name: web-video-watch
-description: 当需要观看非本地视频时由 Agent 按需使用。适用于 macOS 内置浏览器中的 B 站、网课、直播和其他网页播放器，按问题采集指定区域的短片并分析画面与声音。本地视频或能直接读取的附件优先使用视频理解工具，仅查标题或简介无需录屏。
+description: Agent 按需观看 B 站等非本地视频。在 macOS 内置浏览器的隐藏临时标签里预览播放器、按需采集短片和声音，不抢前台。本地文件或附件优先用视频理解工具，仅查标题或简介无需采集。
 ---
 
-# 观看非本地视频
+# 后台观看网页视频
 
-入口为本技能目录下的 `scripts/watch`（下文用 `W` 指向它）。使用 macOS 14+、硬件 HEVC、Swift 命令行工具、Python 3.9+ 和 ffmpeg。首次使用自动编译。需要宿主应用有屏幕与系统音频录制权限。
+默认保持用户的窗口、标签、鼠标、键盘和音量原样。不要显示、激活、最大化或全屏浏览器。不要把用户切走理解成“需要重新拉回”。禁止用系统输入模拟操作。仅看获准访问和采集的内容，受保护黑屏或访问受限时停止。
 
-1. 用已登录的内置浏览器打开目标，核对标题、播放时间、画面与音量。仅观看任务所需的、允许录制的内容。遇到受保护黑屏或访问限制就停下。只为需要的片段显示播放器，记下原来的静音、全屏和可见状态。音频可能包含同一应用的其他标签页，不采集麦克风。无法排除无关声音时用 `--mute`。
-2. 让播放器进入全屏并等布局稳定。运行 `"$W" windows` 核对应用、窗口 ID 和尺寸。裁切按该窗口左上角起算的逻辑点填写，顺序为 x,y,宽,高。网页坐标可能有工具栏偏移或缩放，勿把浏览器视口直接当整窗。确认全屏视频独占窗口后才可选取全窗或去掉黑边。不能确认目标时先解决定位。录制期间保持目标可见且不要切换标签。窗口尺寸改变会中断采集，窗口内换页不会。
-3. 按需播放并启动短时录制。首次使用先录 2 秒本地检查裁切与声音。下例仅示意已核实的 1512×949 窗口，使用实际参数替换。
+## 默认路径
 
-   ```sh
-   W="$HOME/.codex/skills/web-video-watch/scripts/watch"
-   "$W" windows
-   "$W" record --window "$ID" --size 1512x949 --crop 0,50,1512,848 --seconds 30
-   ```
+通过浏览器插件连接隐藏的内置浏览器（iab），读取用户链接，在自己的临时标签操作。保留 BV 号、分集 p 和起点 t，去掉不必要的跟踪参数。只用标签内的浏览器接口。切勿操作用户正在观看的原标签。已有可见浏览器时不要改它的可见性，等待独立的隐藏会话或说明限制。
 
-   默认 auto 长边上限 960，随运动在约 4–15 fps 间变化，静止画面可能更稀疏。讲座用 `--mode talk`（768、5 fps），小字或快速动作短时用 `--mode detail`（1536、30 fps）。默认每 15 秒分段，可用 `--segment 5` 缩短等待。每次限 1–600 秒。采集用 HEVC + 单声道 AAC 24 kHz 的 MP4，适合语音，不能据此评价原始音质或逐帧还原原片。
-4. 让录制命令持续运行，逐行读取 JSON。仅处理 ready 的 path，按 start 秒排序，另加播放器起点并考虑倍速、卡顿。dropped 表示编码背压，audio 为 silent、missing、unverified 时检查播放器静音、实际声音和权限，不能声称听到了。必要时用 ffmpeg 在本地预览单帧排除其他内容。仅将适合交给视频工具的片段传给 get_metadata，再将其 source_ref 传给 video_view，按需请求 frames 和 audio。工具可能上传片段。仅限本地的请求使用离线工具。边录边分析需主动消费 ready 事件。遇到 error 时检查已完成范围。
-5. 每段用完就运行 `"$W" ack "$CLIP"` 删除本地文件，CLIP 为 ready 的绝对路径。结束时核对 done 和片段数、恢复播放器状态并关闭本次临时标签。失败也要收尾。独立清理进程按启动时间加录制时长、30 秒宽限和默认 1800 秒保留期兜底，可指定 `--ttl 60`。进程被系统终止后，下次调用会清扫超过 71 分钟的遗留会话。清理范围仅限本地专用缓存。
+在 Node 会话里使用本技能目录下的 scripts/hidden.mjs。下面假设 browser 是内置浏览器，url 是目标网址，安装在默认路径。
+
+```js
+var root = nodeRepl.homeDir + '/.codex/skills/web-video-watch'
+var {openHidden} = await import(root + '/scripts/hidden.mjs')
+var view = await openHidden(browser, url)
+try {
+  nodeRepl.write((await view.tab.playwright.domSnapshot()).match(/\d+:\d+ \/ \d+:\d+/)?.[0])
+  await nodeRepl.emitImage((await view.frame()).bytes)
+} finally {
+  await view.close()
+}
+```
+
+- 构图、风格等先取一帧，看清画面后按需补帧。核对标题和实际播放进度，首屏加载可能短暂空白。不要凭一帧判断动作或声音。看转场等需要连续画面的任务时，在上面 try 内调用 `nodeRepl.write(await view.record({seconds:5, fps:5}))`。较长录制可用 onEvent 回调消费 ready。为 Node 调用留足超时。最后关闭自己的临时标签。
+- 工具检查视口中唯一完整的 video 元素。使用自定义播放器时先核查页面 DOM，再传入有依据的 CSS 选择器 `openHidden(browser, url, {selector})`。页面变化、窗口被显示、区域不明确时停止。不要转为前台重试。临时标签视口只在内存中裁切，只将播放器区域存入短片。
+- 默认不采音。播放器本身仍可能出声，避免开启外放。需要声音时先找可用字幕。只有确定同应用无无关音源、允许有声播放且只有该临时标签时，才用 `scripts/watch windows` 核实 ChatGPT 窗口 ID，传入 `audioWindow: ID`。应用音频不保证逐标签隔离，不调整系统音量。检查 audio 是否为 signal，其他状态都不能声称听到了。
+- 默认首段 2 秒，后续每 15 秒一段。按 start 排序，结合起点、倍速和卡顿核对时间。仅将检查过且适合上传的 ready 短片交给视频理解工具。每段分析完执行 `scripts/watch ack "$CLIP"`，使用 ready.path 的绝对路径。默认从启动算起，加录制时长、30 秒和 1800 秒后兜底清理。
+
+## 已指定的普通窗口
+
+仅当任务明确要采集某个已有窗口且能核实区域时，使用 `scripts/watch windows` 和 `scripts/watch record --window "$ID" --size "$SIZE" --crop "$RECT" --seconds 5 --mute`。SIZE 为宽x高，RECT 为窗口左上角起算的 x,y,宽,高（逻辑点）。无需置顶。不要在用户会切换标签的窗口录制，目标可能混入其他内容。隐藏或最小化、窗口变化、黑屏、停帧时停下，不抢回焦点。

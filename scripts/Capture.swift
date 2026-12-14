@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import CoreImage
 import Darwin
 import Foundation
 import ScreenCaptureKit
@@ -132,16 +133,20 @@ struct Motion {
 }
 final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
   let queue = DispatchQueue(label: "watch.samples"), group = DispatchGroup()
+  let lead: Double
   let folder: URL, mode: Mode, size: CGSize, length: Double, span: Double, sound: Bool
   var first: CMTime?, previous: CMSampleBuffer?, lastTime = -1.0, motion = Motion()
   var parts = [Int: Part](), next = 0, failure: Error?, ended = false
-  init(_ folder: URL, _ mode: Mode, _ size: CGSize, _ length: Double, _ span: Double, _ sound: Bool)
-  {
+  init(
+    _ folder: URL, _ mode: Mode, _ size: CGSize, _ length: Double, _ span: Double, _ sound: Bool,
+    _ lead: Double
+  ) {
     self.folder = folder
     self.mode = mode
     self.size = size
     self.length = length
     self.span = span
+    self.lead = lead
     self.sound = sound
   }
   func drain() async {
@@ -151,9 +156,10 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
   }
   func fail(_ e: Error) { queue.async { self.failure = e } }
   func stream(_ stream: SCStream, didStopWithError error: Error) { fail(error) }
+  func boundary(_ i: Int) -> Double { i == 0 ? 0 : lead + Double(i - 1) * span }
   func part(_ i: Int) throws -> Part {
     if let part = parts[i] { return part }
-    let offset = Double(i) * span
+    let offset = boundary(i)
     let start = first! + CMTime(seconds: offset, preferredTimescale: 60000)
     let part = try Part(
       folder.appendingPathComponent(String(format: "%04d.partial", i)), start, offset, size, mode,
@@ -175,10 +181,10 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     }
   }
   func tick(_ time: Double, final: Bool = false) throws {
-    while Double(next) * span < length && (final || time >= Double(next + 1) * span + 0.35) {
+    while boundary(next) < length && (final || time >= boundary(next + 1) + (sound ? 0.35 : 0.10)) {
       let p = try part(next)
       try seed(p)
-      p.close(min(span, length - p.offset), group, fail)
+      p.close(min(boundary(next + 1), length) - p.offset, group, fail)
       parts.removeValue(forKey: next)
       next += 1
     }
@@ -186,16 +192,22 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
   func stream(
     _ stream: SCStream, didOutputSampleBuffer s: CMSampleBuffer, of type: SCStreamOutputType
   ) {
+    consume(s, type, external: false)
+  }
+  func consume(_ s: CMSampleBuffer, _ type: SCStreamOutputType, external: Bool) {
     guard !ended, failure == nil, s.isValid, CMSampleBufferDataIsReady(s) else { return }
     let pts = s.presentationTimeStamp
     guard pts.isNumeric else { return }
     let video = type == .screen
     if video {
-      guard
-        let a = CMSampleBufferGetSampleAttachmentsArray(s, createIfNecessary: false)
-          as? [[SCStreamFrameInfo: Any]],
-        let status = a.first?[.status] as? Int, status == SCFrameStatus.complete.rawValue,
-        let buf = s.imageBuffer
+      if !external {
+        guard
+          let a = CMSampleBufferGetSampleAttachmentsArray(s, createIfNecessary: false)
+            as? [[SCStreamFrameInfo: Any]],
+          let status = a.first?[.status] as? Int, status == SCFrameStatus.complete.rawValue
+        else { return }
+      }
+      guard let buf = s.imageBuffer
       else { return }
       guard CVPixelBufferGetWidth(buf) == Int(size.width),
         CVPixelBufferGetHeight(buf) == Int(size.height)
@@ -211,7 +223,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     guard let first else { return }
     let t = (pts - first).seconds
     guard t >= 0, t < length else { return }
-    let i = Int(t / span)
+    let i = t < lead ? 0 : 1 + Int((t - lead) / span)
     guard i >= next else { return }
     do {
       try tick(t)
@@ -219,9 +231,9 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
       if video && i > next { try seed(try part(i - 1)) }
       let p = try part(i)
       if video {
-        let fast = mode.adaptive && motion.active(s.imageBuffer!, t)
+        let fast = !external && mode.adaptive && motion.active(s.imageBuffer!, t)
         if p.frames == 0 && t - p.offset > 0.001 { try seed(p) }
-        if mode.adaptive && !fast && p.frames > 0 && t - lastTime < 0.24 { return }
+        if !external && mode.adaptive && !fast && p.frames > 0 && t - lastTime < 0.24 { return }
         if t <= lastTime { return }
         try p.append(s, video: true, fast: fast)
         previous = s
@@ -232,6 +244,131 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     } catch { failure = error }
   }
 }
+// Viewport pixels live in memory only. Require exact 1:1 viewport coordinates.
+struct Region {
+  let viewport: CGSize
+  let rect: CGRect
+  init(_ value: String) throws {
+    let v = value.split(separator: ",", omittingEmptySubsequences: false).compactMap { Int($0) }
+    guard v.count == 6, v.allSatisfy({ (0...8192).contains($0) }),
+      v[2] + v[4] <= v[0], v[3] + v[5] <= v[1],
+      v[4] >= 32, v[5] >= 32, v[4] <= 4096, v[5] <= 4096,
+      v[4] % 2 == 0, v[5] % 2 == 0
+    else { throw Failure("Invalid player rectangle") }
+    viewport = CGSize(width: v[0], height: v[1])
+    rect = CGRect(x: v[2], y: v[1] - v[3] - v[5], width: v[4], height: v[5])
+  }
+  func crop(_ data: Data) throws -> CIImage {
+    guard let source = CIImage(data: data), source.extent == CGRect(origin: .zero, size: viewport)
+    else { throw Failure("Unexpected viewport scale or image size") }
+    return source.cropped(to: rect).transformed(
+      by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
+  }
+}
+
+// Feed only the isolated tab's player pixels. ScreenCaptureKit is used exclusively
+// for opt-in app audio here, never to read the desktop or render the tab.
+func pipeCapture(_ args: [String]) async throws {
+  let region = try Region(args[2])
+  guard
+    let length = Double(args[3]), (1...600).contains(length),
+    let span = Double(args[4]), (2...60).contains(span),
+    let lead = Double(args[5]), (1...60).contains(lead),
+    let mode = modes[args[6]], let id = UInt32(args[8])
+  else { throw Failure("Invalid frame pipe settings") }
+  let size = region.rect.size
+  let rec = Recorder(URL(fileURLWithPath: args[7]), mode, size, length, span, id != 0, lead)
+  var audioStream: SCStream?
+  if id != 0 {
+    guard CGPreflightScreenCaptureAccess() else {
+      throw Failure("System audio permission required")
+    }
+    let content = try await SCShareableContent.excludingDesktopWindows(
+      true, onScreenWindowsOnly: true)
+    guard let w = content.windows.first(where: { $0.windowID == id && $0.windowLayer == 0 }),
+      w.owningApplication?.applicationName == "ChatGPT"
+    else { throw Failure("Expected the verified ChatGPT browser window for audio") }
+    let cfg = SCStreamConfiguration()
+    cfg.capturesAudio = true
+    cfg.sampleRate = 48000
+    cfg.channelCount = 1
+    cfg.width = 64
+    cfg.height = 64
+    let stream = SCStream(
+      filter: SCContentFilter(desktopIndependentWindow: w),
+      configuration: cfg, delegate: rec)
+    try stream.addStreamOutput(rec, type: .audio, sampleHandlerQueue: rec.queue)
+    try await stream.startCapture()
+    audioStream = stream
+  }
+  let ctx = CIContext(options: [.cacheIntermediates: false])
+  let clock = CMClockGetHostTimeClock()
+  let epoch = CMClockGetTime(clock).seconds - Date().timeIntervalSince1970
+  event(["event": "listening"])
+  // Each line contains a wall-clock timestamp in ms and a base64 browser snapshot.
+  // Browser and recorder must run on the same Mac. Never fill long browser stalls.
+  var last = -1.0
+  var complete = false
+  while let line = readLine() {
+    if line == "end" {
+      complete = true
+      break
+    }
+    try autoreleasepool {
+      let pair = line.split(separator: " ", maxSplits: 1)
+      guard pair.count == 2, let stamp = Double(pair[0]), stamp.isFinite,
+        pair[1].count < 16_000_000,
+        let data = Data(base64Encoded: String(pair[1]))
+      else { throw Failure("Invalid frame") }
+      let image = try region.crop(data)
+      let pts = stamp / 1000 + epoch
+      let age = CMClockGetTime(clock).seconds - pts
+      guard (-0.1...2).contains(age), pts > last, last < 0 || pts - last < 2.0
+      else { throw Failure("Stale frame or stalled browser") }
+      last = pts
+      var raw: CVPixelBuffer?
+      guard
+        CVPixelBufferCreate(
+          nil, Int(size.width), Int(size.height), kCVPixelFormatType_32BGRA,
+          [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &raw) == kCVReturnSuccess,
+        let buf = raw
+      else { throw Failure("Pixel buffer allocation failed") }
+      ctx.render(image, to: buf)
+      var fmt: CMVideoFormatDescription?
+      var sample: CMSampleBuffer?
+      var timing = CMSampleTimingInfo(
+        duration: .invalid,
+        presentationTimeStamp: CMTime(seconds: pts, preferredTimescale: 1_000_000),
+        decodeTimeStamp: .invalid)
+      guard
+        CMVideoFormatDescriptionCreateForImageBuffer(
+          allocator: nil, imageBuffer: buf,
+          formatDescriptionOut: &fmt) == noErr, let fmt,
+        CMSampleBufferCreateReadyWithImageBuffer(
+          allocator: nil, imageBuffer: buf,
+          formatDescription: fmt, sampleTiming: &timing, sampleBufferOut: &sample) == noErr,
+        let sample
+      else { throw Failure("Frame conversion failed") }
+      try rec.queue.sync {
+        rec.consume(sample, .screen, external: true)
+        if let e = rec.failure { throw e }
+      }
+    }
+  }
+  if let stream = audioStream { try await stream.stopCapture() }
+  try rec.queue.sync {
+    rec.ended = true
+    if let e = rec.failure { throw e }
+    guard complete, let first = rec.first, last - first.seconds >= length - 1.1,
+      CMClockGetTime(clock).seconds - first.seconds >= length - 0.05
+    else { throw Failure("Incomplete browser session") }
+    try rec.tick(length, final: true)
+  }
+  await rec.drain()
+  if let e = rec.queue.sync(execute: { rec.failure }) { throw e }
+  event(["event": "done", "segments": rec.next])
+}
+
 @main struct Main {
   static func main() async {
     do { try await run() } catch {
@@ -240,8 +377,22 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     }
   }
   static func run() async throws {
-    _ = NSApplication.shared
+    _ = NSApplication.shared.setActivationPolicy(.prohibited)
     let args = CommandLine.arguments
+    if args.count == 3 && args[1] == "preview" {
+      let region = try Region(args[2])
+      let image = try region.crop(FileHandle.standardInput.readDataToEndOfFile())
+      guard
+        let data = CIContext().jpegRepresentation(
+          of: image, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
+      else { throw Failure("Preview failed") }
+      FileHandle.standardOutput.write(data)
+      return
+    }
+    if args.count == 9 && args[1] == "pipe" {
+      try await pipeCapture(args)
+      return
+    }
     guard CGPreflightScreenCaptureAccess() else {
       throw Failure("Grant Screen & System Audio Recording to host app in System Settings")
     }
@@ -259,7 +410,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
       }
       return
     }
-    guard args.count == 9, let id = UInt32(args[1]),
+    guard args.count == 10, let lead = Double(args[9]), let id = UInt32(args[1]),
       let w = windows.first(where: { $0.windowID == id }),
       let mode = modes[args[3]], let length = Double(args[4]), let span = Double(args[5]),
       (1...600).contains(length), (2...60).contains(span)
@@ -287,7 +438,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     cfg.channelCount = 1
     let rec = Recorder(
       URL(fileURLWithPath: args[7]), mode, CGSize(width: cfg.width, height: cfg.height), length,
-      span, cfg.capturesAudio)
+      span, cfg.capturesAudio, lead)
     guard args[8] == "\(Int(w.frame.width))x\(Int(w.frame.height))" else {
       throw Failure("Window size changed; recheck crop")
     }

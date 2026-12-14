@@ -71,19 +71,23 @@ def audio_check(path):
 
 
 def record(a):
+    start = time.monotonic()
     exe = binary()
     if not a.mute and not shutil.which("ffmpeg"):
         raise RuntimeError("ffmpeg required for sound checks")
     folder = Path(tempfile.mkdtemp(prefix="run-", dir=ROOT))
     (folder / ".active").touch()
     command = [exe, str(a.window), a.crop, a.mode, str(a.seconds), str(a.segment),
-               "no" if a.mute else "yes", folder, a.size]
+               "no" if a.mute else "yes", folder, a.size, str(a.first)]
+    if a.cmd == "pipe":
+        command = [exe, "pipe", a.size, str(a.seconds), str(a.segment), str(a.first),
+                   a.mode, folder, str(a.window)]
     ok = False
     try:
         subprocess.Popen([sys.executable, HERE, "_expire", folder, str(a.seconds + a.ttl + 30)],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True)
-        emit(event="session", folder=str(folder), mode=a.mode, ttl=a.ttl)
+        emit(event="session", folder=str(folder), mode=a.mode, ttl=a.ttl, first=a.first, segment=a.segment)
         with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as proc:
             watchdog = threading.Timer(a.seconds + 25, proc.kill)
             watchdog.start()
@@ -101,6 +105,7 @@ def record(a):
                         ok = True
                     elif row.get("event") == "error":
                         raise RuntimeError(row["message"])
+                    row["elapsedMs"] = round(1000 * (time.monotonic() - start))
                     emit(**row)
                 if proc.wait() or not ok:
                     raise RuntimeError("Capture interrupted or encoder failed")
@@ -137,22 +142,43 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("windows", help="list visible window IDs and sizes in points")
-    rec = sub.add_parser("record", help="bounded window capture with JSONL output")
+    settings = argparse.ArgumentParser(add_help=False)
+    settings.add_argument("--mode", choices=["auto", "talk", "detail"], default="auto")
+    settings.add_argument("--seconds", type=int, required=True)
+    settings.add_argument("--segment", type=int, help="regular segment length (default 15)")
+    settings.add_argument("--first", type=int, help="first segment length (default 2 or explicit --segment)")
+    settings.add_argument("--ttl", type=int, default=TTL, help="fallback retention, 10..3600 seconds")
+    pipe = sub.add_parser("pipe", parents=[settings], help="receive timed frames from hidden.mjs")
+    pipe.add_argument("--region", dest="size", required=True)
+    sub.add_parser("preview", help="crop one tab image in memory").add_argument("--region", required=True)
+    pipe.add_argument("--audio-window", dest="window", type=int, default=0,
+                      help="optional ChatGPT window ID for app audio")
+    pipe.set_defaults(crop="")
+    rec = sub.add_parser("record", parents=[settings], help="bounded window capture with JSONL output")
     rec.add_argument("--window", type=int, required=True)
     rec.add_argument("--size", required=True, help="expected window WIDTHxHEIGHT")
     rec.add_argument("--crop", required=True, help="window-local x,y,width,height in points")
-    rec.add_argument("--mode", choices=["auto", "talk", "detail"], default="auto")
-    rec.add_argument("--seconds", type=int, required=True)
-    rec.add_argument("--segment", type=int, default=15)
-    rec.add_argument("--ttl", type=int, default=TTL, help="fallback retention, 10..3600 seconds")
     rec.add_argument("--mute", action="store_true", help="capture only video")
     sub.add_parser("ack", help="delete analyzed clips").add_argument("paths", nargs="+")
     sub.add_parser("gc", help="sweep abandoned sessions")
     a = parser.parse_args()
     gc()
-    if a.cmd == "windows":
+    if a.cmd == "preview":
+        exe = binary()
+        os.execv(exe, [str(exe), "preview", a.region])
+    elif a.cmd == "windows":
         subprocess.run([binary(), "windows"], check=True)
-    elif a.cmd == "record":
+    elif a.cmd in ("record", "pipe"):
+        if a.cmd == "pipe":
+            a.mute = not a.window
+            if not re.fullmatch(r"[0-9]{1,4}(,[0-9]{1,4}){5}", a.size) or a.window < 0:
+                parser.error("invalid pipe dimensions or audio target")
+        if a.first is None:
+            a.first = 2 if a.segment is None else a.segment
+        if a.segment is None:
+            a.segment = 15
+        if not 1 <= a.first <= 60:
+            parser.error("first 1..60")
         if not (1 <= a.seconds <= 600 and 2 <= a.segment <= 60 and 10 <= a.ttl <= 3600):
             parser.error("seconds 1..600, segment 2..60, ttl 10..3600")
         record(a)

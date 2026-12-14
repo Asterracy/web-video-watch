@@ -1,6 +1,6 @@
 interface:
   display_name: "Web Video Watch"
-  short_description: "按需观看非本地视频，采集指定播放器区域并分段分析画面与声音"
+  short_description: "后台观看网页视频，优先预览播放器，按需采集短片和声音"
   default_prompt: "用 $web-video-watch 看一下网页视频中与问题有关的片段。"
 policy:
   allow_implicit_invocation: true
